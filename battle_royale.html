@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>简化吃鸡原型 - 俯视视角</title>
+    <style>
+        :root {
+            --map-size: 800px;
+            --player-color: #007bff;
+            --enemy-color: #dc3545;
+            --safezone-color: rgba(0, 255, 0, 0.2);
+            --dangerzone-color: rgba(255, 0, 0, 0.2);
+            --loot-color: #ffc107;
+        }
+
+        body {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            background-color: #333;
+            font-family: Arial, sans-serif;
+            flex-direction: column;
+        }
+
+        #game-area {
+            position: relative;
+            width: var(--map-size);
+            height: var(--map-size);
+            background-color: #6c757d; /* 灰色地图背景 */
+            overflow: hidden;
+            border: 4px solid #fff;
+            box-shadow: 0 0 20px rgba(0, 0, 0, 0.8);
+        }
+
+        /* 游戏实体基础样式 */
+        .entity {
+            position: absolute;
+            width: 15px;
+            height: 15px;
+            border-radius: 50%;
+            transition: background-color 0.1s;
+        }
+
+        #player {
+            background-color: var(--player-color);
+            z-index: 10;
+        }
+
+        .enemy {
+            background-color: var(--enemy-color);
+            z-index: 9;
+        }
+
+        .enemy.target-player {
+            background-color: #ff00ff; /* 瞄准玩家时变色 */
+        }
+
+        .loot {
+            background-color: var(--loot-color);
+            width: 10px;
+            height: 10px;
+            border-radius: 3px;
+            z-index: 8;
+        }
+
+        /* 安全区 (毒圈) 样式 */
+        #safe-zone {
+            position: absolute;
+            border: 5px dashed rgba(255, 255, 255, 0.7);
+            background-color: var(--safezone-color);
+            box-sizing: border-box;
+            transition: width 1s linear, height 1s linear, top 1s linear, left 1s linear;
+        }
+        
+        /* 玩家武器 (射线) */
+        .bullet {
+            position: absolute;
+            background-color: yellow;
+            width: 5px;
+            height: 5px;
+            border-radius: 50%;
+            z-index: 15;
+        }
+
+        /* HUD 和控制台 */
+        #hud {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: white;
+            padding: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            border-radius: 5px;
+            font-size: 14px;
+            z-index: 20;
+        }
+
+        #message-box {
+            width: var(--map-size);
+            margin-top: 10px;
+            padding: 10px;
+            background-color: #222;
+            color: #fff;
+            text-align: center;
+            border-radius: 5px;
+            font-size: 16px;
+        }
+        
+        #restart-button {
+            margin-top: 20px;
+            padding: 10px 20px;
+            font-size: 18px;
+            cursor: pointer;
+            background-color: #28a745;
+            color: white;
+            border: none;
+            border-radius: 5px;
+            display: none;
+        }
+    </style>
+</head>
+<body>
+
+<div id="game-area">
+    <div id="safe-zone"></div>
+    <div id="player" class="entity"></div>
+    <div id="hud">
+        HP: <span id="player-hp">100</span><br>
+        敌人剩余: <span id="enemies-left">5</span><br>
+        当前武器: <span id="weapon-name">手枪</span>
+    </div>
+</div>
+
+<div id="message-box">使用 **WASD** 移动，点击鼠标 **射击**！找到补给箱获取更好武器！</div>
+<button id="restart-button" onclick="initGame()">重新开始</button>
+
+<script>
+    // --- 配置与常量 ---
+    const MAP_SIZE = 800;
+    const PLAYER_SPEED = 3;
+    const ENEMY_SPEED = 1.5;
+    const BULLET_SPEED = 10;
+    const ENEMY_COUNT = 5;
+    const LOOT_COUNT = 5;
+    const SAFE_ZONE_SHRINK_TIME = 15000; // 15秒开始收缩
+    const SAFE_ZONE_DAMAGE = 1; // 每秒扣除的伤害
+    const SAFE_ZONE_SHRINK_RATE = 0.5; // 每帧收缩像素
+
+    // --- DOM 元素引用 ---
+    const gameArea = document.getElementById('game-area');
+    const playerEl = document.getElementById('player');
+    const safeZoneEl = document.getElementById('safe-zone');
+    const playerHpEl = document.getElementById('player-hp');
+    const enemiesLeftEl = document.getElementById('enemies-left');
+    const weaponNameEl = document.getElementById('weapon-name');
+    const messageBox = document.getElementById('message-box');
+    const restartButton = document.getElementById('restart-button');
+
+    // --- 游戏状态 ---
+    let gameLoop;
+    let isGameOver = false;
+    let keys = {};
+    let enemies = [];
+    let bullets = [];
+    let lootBoxes = [];
+    let safeZone = { size: MAP_SIZE, top: 0, left: 0, targetSize: MAP_SIZE, targetTop: 0, targetLeft: 0 };
+    let timeToShrink = SAFE_ZONE_SHRINK_TIME;
+
+    // --- 玩家状态 ---
+    let player = {
+        x: MAP_SIZE / 2,
+        y: MAP_SIZE / 2,
+        hp: 100,
+        width: 15,
+        height: 15,
+        weapon: { name: 'Pistol', damage: 10, rate: 300, lastShot: 0, range: 400 } // rate: 毫秒
+    };
+    
+    // --- 武器配置 ---
+    const WEAPONS = [
+        { name: 'Pistol', damage: 10, rate: 300, range: 400 },
+        { name: 'Shotgun', damage: 30, rate: 800, range: 250 },
+        { name: 'Rifle', damage: 15, rate: 100, range: 600 }
+    ];
+
+    // --- 核心工具函数 ---
+
+    function checkCollision(objA, objB) {
+        return objA.x < objB.x + objB.width &&
+               objA.x + objA.width > objB.x &&
+               objA.y < objB.y + objB.height &&
+               objA.y + objA.height > objB.y;
+    }
+
+    function distance(x1, y1, x2, y2) {
+        return Math.sqrt(Math.pow(x2 - x1, 2) + Math.pow(y2 - y1, 2));
+    }
+
+    function getRandomPosition(size) {
+        return Math.random() * (MAP_SIZE - size);
+    }
+
+    // --- 游戏实体生成 ---
+
+    function createEnemy(x, y) {
+        const enemy = {
+            id: Date.now() + Math.random(),
+            x, y,
+            hp: 50,
+            width: 15,
+            height: 15,
+            lastShot: 0,
+            weapon: { name: 'Pistol', damage: 5, rate: 1000, range: 300 },
+            el: document.createElement('div')
+        };
+        enemy.el.className = 'entity enemy';
+        enemy.el.style.left = `${x}px`;
+        enemy.el.style.top = `${y}px`;
+        gameArea.appendChild(enemy.el);
+        enemies.push(enemy);
+    }
+
+    function createLootBox() {
+        const loot = {
+            x: getRandomPosition(10),
+            y: getRandomPosition(10),
+            width: 10,
+            height: 10,
+            weapon: WEAPONS[Math.floor(Math.random() * WEAPONS.length)],
+            el: document.createElement('div')
+        };
+        loot.el.className = 'entity loot';
+        loot.el.style.left = `${loot.x}px`;
+        loot.el.style.top = `${loot.y}px`;
+        gameArea.appendChild(loot.el);
+        lootBoxes.push(loot);
+    }
+
+    // --- 游戏初始化 ---
+
+    function initGame() {
+        // 清理旧状态
+        isGameOver = false;
+        keys = {};
+        enemies = [];
+        bullets = [];
+        lootBoxes = [];
+        clearInterval(gameLoop);
+        gameArea.innerHTML = '<div id="safe-zone"></div><div id="player" class="entity"></div>'; // 重置DOM
+        
+        // 重新设置玩家和安全区
+        player = { x: MAP_SIZE / 2, y: MAP_SIZE / 2, hp: 100, width: 15, height: 15, weapon: WEAPONS[0] };
+        safeZone = { size: MAP_SIZE, top: 0, left: 0, targetSize: MAP_SIZE, targetTop: 0, targetLeft: 0 };
+        timeToShrink = SAFE_ZONE_SHRINK_TIME;
+
+        // 重新引用 DOM 元素
+        playerEl.style.left = `${player.x}px`;
+        playerEl.style.top = `${player.y}px`;
+        playerEl.style.display = 'block';
+        safeZoneEl.style.width = `${MAP_SIZE}px`;
+        safeZoneEl.style.height = `${MAP_SIZE}px`;
+        safeZoneEl.style.left = '0px';
+        safeZoneEl.style.top = '0px';
+
+        messageBox.innerText = "使用 WASD 移动，点击鼠标射击！生存下来！";
+        restartButton.style.display = 'none';
+
+        // 生成敌人和补给
+        for (let i = 0; i < ENEMY_COUNT; i++) {
+            createEnemy(getRandomPosition(20), getRandomPosition(20));
+        }
+        for (let i = 0; i < LOOT_COUNT; i++) {
+            createLootBox();
+        }
+
+        updateHUD();
+        setupInputHandlers();
+        gameLoop = setInterval(update, 1000 / 60); // 60 FPS
+    }
+
+    // --- 输入处理 ---
+
+    function setupInputHandlers() {
+        document.onkeydown = (e) => { keys[e.key.toLowerCase()] = true; };
+        document.onkeyup = (e) => { keys[e.key.toLowerCase()] = false; };
+        gameArea.onclick = (e) => shoot(e);
+    }
+
+    function shoot(e) {
+        if (isGameOver || Date.now() - player.weapon.lastShot < player.weapon.rate) return;
+
+        player.weapon.lastShot = Date.now();
+
+        // 计算鼠标相对于游戏区域的位置
+        const rect = gameArea.getBoundingClientRect();
+        const targetX = e.clientX - rect.left;
+        const targetY = e.clientY - rect.top;
+
+        const startX = player.x + player.width / 2;
+        const startY = player.y + player.height / 2;
+
+        const angle = Math.atan2(targetY - startY, targetX - startX);
+        const vx = Math.cos(angle) * BULLET_SPEED;
+        const vy = Math.sin(angle) * BULLET_SPEED;
+
+        createBullet(startX, startY, vx, vy, player.weapon.damage, player.weapon.range, 'player');
+    }
+
+    function createBullet(x, y, vx, vy, damage, range, owner) {
+        const bullet = {
+            x, y, vx, vy, damage, range, owner, distanceTraveled: 0,
+            width: 5, height: 5,
+            el: document.createElement('div')
+        };
+        bullet.el.className = 'bullet';
+        bullet.el.style.left = `${x}px`;
+        bullet.el.style.top = `${y}px`;
+        gameArea.appendChild(bullet.el);
+        bullets.push(bullet);
+    }
+
+    // --- 游戏逻辑更新 ---
+
+    function update() {
+        if (isGameOver) return;
+
+        handlePlayerMovement();
+        handleSafeZone();
+        handleEnemies();
+        handleBullets();
+        handleLooting();
+        
+        checkWinCondition();
+        updateHUD();
+    }
+
+    function handlePlayerMovement() {
+        let dx = 0;
+        let dy = 0;
+
+        if (keys['w']) dy -= PLAYER_SPEED;
+        if (keys['s']) dy += PLAYER_SPEED;
+        if (keys['a']) dx -= PLAYER_SPEED;
+        if (keys['d']) dx += PLAYER_SPEED;
+
+        player.x = Math.max(0, Math.min(MAP_SIZE - player.width, player.x + dx));
+        player.y = Math.max(0, Math.min(MAP_SIZE - player.height, player.y + dy));
+
+        playerEl.style.left = `${player.x}px`;
+        playerEl.style.top = `${player.y}px`;
+    }
+
+    function handleSafeZone() {
+        timeToShrink -= 1000 / 60; // 减去帧时间
+
+        // 1. 安全区收缩计时
+        if (timeToShrink <= 0) {
+            if (safeZone.size > 100 && safeZone.size === safeZone.targetSize) {
+                // 设置新的目标区
+                safeZone.targetSize = Math.max(100, safeZone.size * 0.7);
+                safeZone.targetLeft = getRandomPosition(safeZone.targetSize);
+                safeZone.targetTop = getRandomPosition(safeZone.targetSize);
+                messageBox.innerText = "安全区正在收缩！请进入新区域！";
+            }
+        }
+        
+        // 2. 实际收缩
+        if (safeZone.size > safeZone.targetSize) {
+            safeZone.size -= SAFE_ZONE_SHRINK_RATE;
+            safeZone.left += (safeZone.targetLeft - safeZone.left) * 0.01;
+            safeZone.top += (safeZone.targetTop - safeZone.top) * 0.01;
+
+            safeZoneEl.style.width = `${safeZone.size}px`;
+            safeZoneEl.style.height = `${safeZone.size}px`;
+            safeZoneEl.style.left = `${safeZone.left}px`;
+            safeZoneEl.style.top = `${safeZone.top}px`;
+        } else if (safeZone.size <= 100 && safeZone.size === safeZone.targetSize) {
+             // 最小圈，重置计时器，准备下一轮随机收缩
+             timeToShrink = SAFE_ZONE_SHRINK_TIME; 
+        }
+
+
+        // 3. 毒圈伤害检查 (每秒检查一次，简化为每帧检查)
+        const playerCenter = { 
+            x: player.x + player.width / 2, 
+            y: player.y + player.height / 2 
+        };
+
+        if (playerCenter.x < safeZone.left || 
+            playerCenter.x > safeZone.left + safeZone.size ||
+            playerCenter.y < safeZone.top ||
+            playerCenter.y > safeZone.top + safeZone.size) 
+        {
+            player.hp = Math.max(0, player.hp - SAFE_ZONE_DAMAGE * (1/60)); // 模拟每秒伤害
+            if (player.hp <= 0) endGame("你被毒圈淘汰了...");
+        }
+
+        // 计时提示
+        if (timeToShrink > 0) {
+            messageBox.innerText = `安全区将在 ${Math.ceil(timeToShrink / 1000)} 秒后收缩。`;
+        }
+    }
+
+    function handleLooting() {
+        lootBoxes = lootBoxes.filter(loot => {
+            if (checkCollision(player, loot)) {
+                // 找到补给箱，获取新武器
+                player.weapon = loot.weapon;
+                messageBox.innerText = `恭喜！你获得了新的武器：**${player.weapon.name}**！`;
+                loot.el.remove();
+                return false; // 移除补给箱
+            }
+            return true;
+        });
+    }
+
+    function handleEnemies() {
+        enemies.forEach(enemy => {
+            // 简单 AI: 总是追逐玩家
+            const dx = player.x - enemy.x;
+            const dy = player.y - enemy.y;
+            const dist = distance(player.x, player.y, enemy.x, enemy.y);
+
+            if (dist > 10) {
+                 // 移动
+                const angle = Math.atan2(dy, dx);
+                enemy.x += Math.cos(angle) * ENEMY_SPEED;
+                enemy.y += Math.sin(angle) * ENEMY_SPEED;
+            }
+
+            // 射击逻辑
+            if (dist < enemy.weapon.range && Date.now() - enemy.lastShot > enemy.weapon.rate) {
+                enemy.lastShot = Date.now();
+                const enemyCenterX = enemy.x + enemy.width / 2;
+                const enemyCenterY = enemy.y + enemy.height / 2;
+                const playerCenterX = player.x + player.width / 2;
+                const playerCenterY = player.y + player.height / 2;
+
+                const shotAngle = Math.atan2(playerCenterY - enemyCenterY, playerCenterX - enemyCenterX);
+                const vx = Math.cos(shotAngle) * BULLET_SPEED;
+                const vy = Math.sin(shotAngle) * BULLET_SPEED;
+
+                createBullet(enemyCenterX, enemyCenterY, vx, vy, enemy.weapon.damage, enemy.weapon.range, 'enemy');
+                enemy.el.classList.add('target-player');
+                setTimeout(() => enemy.el.classList.remove('target-player'), 200);
+            }
+
+
+            // 限制敌人移动范围在地图内
+            enemy.x = Math.max(0, Math.min(MAP_SIZE - enemy.width, enemy.x));
+            enemy.y = Math.max(0, Math.min(MAP_SIZE - enemy.height, enemy.y));
+
+            // 更新 DOM
+            enemy.el.style.left = `${enemy.x}px`;
+            enemy.el.style.top = `${enemy.y}px`;
+        });
+
+        // 检查敌人是否被淘汰
+        enemies = enemies.filter(enemy => {
+            if (enemy.hp <= 0) {
+                messageBox.innerText = `你击败了 ${enemiesLeftEl.innerText} 名敌人中的一个！`;
+                enemy.el.remove();
+                return false;
+            }
+            return true;
+        });
+    }
+
+    function handleBullets() {
+        bullets.forEach(bullet => {
+            // 移动
+            bullet.x += bullet.vx;
+            bullet.y += bullet.vy;
+            bullet.distanceTraveled += BULLET_SPEED;
+
+            // 检查子弹是否超出射程
+            if (bullet.distanceTraveled > bullet.range) {
+                bullet.el.remove();
+                return;
+            }
+
+            // 检查子弹是否命中
+            let hit = false;
+            
+            if (bullet.owner === 'player') {
+                enemies.forEach(enemy => {
+                    if (checkCollision(bullet, enemy)) {
+                        enemy.hp -= bullet.damage;
+                        hit = true;
+                    }
+                });
+            } else if (bullet.owner === 'enemy') {
+                if (checkCollision(bullet, player)) {
+                    player.hp -= bullet.damage;
+                    hit = true;
+                    if (player.hp <= 0) endGame("你被敌人击败了...");
+                }
+            }
+
+            // 如果命中或超出地图边界，则移除
+            if (hit || bullet.x < 0 || bullet.x > MAP_SIZE || bullet.y < 0 || bullet.y > MAP_SIZE) {
+                bullet.el.remove();
+            } else {
+                // 更新 DOM
+                bullet.el.style.left = `${bullet.x}px`;
+                bullet.el.style.top = `${bullet.y}px`;
+            }
+        });
+
+        // 过滤掉已移除的子弹
+        bullets = bullets.filter(bullet => gameArea.contains(bullet.el));
+    }
+
+    // --- 游戏结束和胜利判定 ---
+
+    function checkWinCondition() {
+        if (enemies.length === 0) {
+            endGame("恭喜！你成功吃鸡了！");
+        }
+    }
+
+    function endGame(msg) {
+        isGameOver = true;
+        clearInterval(gameLoop);
+        messageBox.innerText = `游戏结束! ${msg}`;
+        restartButton.style.display = 'block';
+        playerEl.style.display = 'none'; // 隐藏玩家
+    }
+
+    // --- UI 更新 ---
+
+    function updateHUD() {
+        playerHpEl.innerText = Math.max(0, Math.ceil(player.hp));
+        enemiesLeftEl.innerText = enemies.length;
+        weaponNameEl.innerText = player.weapon.name;
+    }
+
+    // --- 启动游戏 ---
+    initGame();
+</script>
+
+</body>
+</html>
